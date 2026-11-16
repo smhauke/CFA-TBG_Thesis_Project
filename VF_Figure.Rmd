@@ -1,0 +1,106 @@
+---
+title: "VF_Figure"
+author: "Shelby Hauke"
+date: "2026-10-25"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Setup
+```{r}
+library(tidyverse)
+library(tinytex)
+library(lmerTest)
+library(emmeans)
+here::i_am("VF_Figure.Rmd")
+```
+
+## Load Data
+```{r}
+csv_complete <- here::here("VF_complete.csv")
+df_complete <- read.csv(csv_complete)
+```
+
+## Summarize Data by Group
+```{r}
+df_summary <- df_complete |>
+  summarise(
+    mean_threshold = mean(threshold),
+    se_threshold   = sd(threshold) / sqrt(n()),
+    .by = c(CFA_MO, Treatment, Timepoint)
+  ) %>% 
+  mutate(
+    Timepoint = factor(Timepoint, 
+                       levels = c("Pre-BL", "Post-BL", "Day 1", "Day 2")),
+    CFA_MO = factor(CFA_MO, 
+                    levels = c("MO", "CFA")),
+    Treatment = factor(Treatment, 
+                       levels = c("VEH", "TBG")),
+    Group = interaction(CFA_MO, 
+                        Treatment,
+                        sep = "+"))
+```
+
+## Plot Data
+```{r}
+# Set color pallet 
+group_colors <- c(
+  "MO+VEH"  = "#969696",
+  "MO+TBG"  = "#252525",
+  "CFA+VEH" = "#FDB863",
+  "CFA+TBG" = "#E66101"
+)
+
+# Set point shapes
+group_shapes <- c(
+  "MO+VEH" = 16, 
+  "MO+TBG" = 17, 
+  "CFA+VEH" = 16, 
+  "CFA+TBG" = 17)
+
+fig1 <- df_summary %>% 
+  ggplot(aes(
+    x = Timepoint,
+    y = mean_threshold,
+    color = Group, 
+    group = Group,
+  )) +
+  geom_line(linewidth = 0.9) +
+  geom_errorbar(
+    aes(ymin = mean_threshold - se_threshold,
+        ymax = mean_threshold + se_threshold),
+    width = 0.12, linewidth = 0.6
+  ) +
+  geom_point(size = 2.5) +
+  scale_colour_manual(values = group_colors, name = NULL) +
+  scale_shape_manual(values = group_shapes, name = NULL) +
+  labs(
+    x      = "Time",
+    y      = "50% Withdrawal Threshold (g)",
+    colour = "Treatment"
+  ) +
+  theme_classic(base_size = 11) 
+  # theme(
+  #   strip.background = element_blank(),
+  #   strip.text       = element_text(face = "bold"),
+  #   legend.position  = "top",
+  #   panel.spacing    = unit(1, "lines")
+  # )
+
+```
+
+## View and Save
+```{r}
+# View figure
+fig1
+
+# # Verify figure is colorblind-friendly
+# colorblindr::cvd_grid(fig1)
+# 
+# # Save figure as image
+# ggsave("Fig1_VF.png", fig1, width = 5, height = 4, dpi = 300)
+```
+

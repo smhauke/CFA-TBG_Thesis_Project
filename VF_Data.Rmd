@@ -1,0 +1,305 @@
+---
+title: "VF_Data"
+author: "Shelby Hauke"
+date: "2026-07-19"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+```{r setup, include=TRUE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Libraries
+```{r}
+library(tidyverse)
+library(tinytex)
+library(lmerTest)
+library(emmeans)
+library(afex)
+library(here)
+```
+
+## Load Data
+```{r}
+here::i_am("VF_Data.Rmd")
+
+# Pre-baseline 
+csv_preBL <- here::here("Raw", "20250828 PRE BL CFA-MO AND TBG-VEH.csv")
+df_preBL <- read.csv(csv_preBL)
+
+# Post-baseline
+csv_postBL <- here::here("Raw", "20250904 POST BL CFA-MO.csv")
+df_postBL <- read.csv(csv_postBL)
+
+# Day 1
+csv_day1 <- here::here("Raw", "20250905 DAY 1 CFA-MO AND TBG-VEH.csv")
+df_day1 <- read.csv(csv_day1)
+
+# Day 2
+csv_day2 <- here::here("Raw", "20250906 DAY 2 CFA-MO AND TBG-VEH.csv")
+df_day2 <- read.csv(csv_day2)
+
+# Treatment Groups
+csv_treatment <- here::here("Other", "20250828 Treatment Groups.csv")
+df_treatment <- read.csv(csv_treatment)
+```
+
+## Merge Data Frames
+```{r}
+# str(df_preBL)
+# str(df_postBL)
+# str(df_day1)
+# str(df_day2)
+# str(df_treatment)
+
+# Remove extra characters in 50% threshold column
+# Standardize type to numeric
+df_preBL <- df_preBL %>%  
+  mutate(`X50..Threshold` = `X50..Threshold` %>%
+           as.character() %>% 
+           str_remove("^[<>]") %>% 
+           as.numeric())
+df_postBL <- df_postBL %>%  
+  mutate(`X50..Threshold` = `X50..Threshold` %>%
+           as.character() %>% 
+           str_remove("^[<>]") %>% 
+           as.numeric())
+df_day1 <- df_day1 %>%  
+  mutate(`X50..Threshold` = `X50..Threshold` %>%
+           as.character() %>% 
+           str_remove("^[<>]") %>% 
+           as.numeric())
+df_day2 <- df_day2 %>%  
+  mutate(`X50..Threshold` = `X50..Threshold` %>%
+           as.character() %>% 
+           str_remove("^[<>]") %>% 
+           as.numeric())
+
+# Add column to record timepoint
+df_preBL  <- mutate(df_preBL,  Timepoint = "Pre-BL")
+df_postBL <- mutate(df_postBL, Timepoint = "Post-BL")
+df_day1   <- mutate(df_day1,   Timepoint = "Day 1")
+df_day2   <- mutate(df_day2,   Timepoint = "Day 2")
+
+# Stack tables
+df_combined <- bind_rows(df_preBL, df_postBL, df_day1, df_day2)
+```
+
+
+## Clean and Order Data
+```{r}
+# Clean ID column names
+df_combined <- mutate(df_combined, MouseID = str_trim(ID))
+
+# Order Timepoints in correct experimental order
+df_combined <- mutate(
+  df_combined,
+  Timepoint = factor(
+    Timepoint,
+    levels = c(
+      "Pre-BL", 
+      "Post-BL", 
+      "Day 1", 
+      "Day 2")
+  )
+)
+
+# Implement ceiling and floor thresholds
+df_combined <- df_combined %>% 
+  mutate(`X50..Threshold` = if_else
+         (`X50..Threshold` > 2.34, 2.34, `X50..Threshold`)
+         ) %>% 
+  mutate(`X50..Threshold` = if_else
+         (`X50..Threshold` < 0.04, 0.04, `X50..Threshold`)
+         )
+
+# Drop unimportant columns
+df_combined <- select(df_combined, MouseID, Timepoint, X50..Threshold)
+```
+
+## Clean and Join Treatment Key
+```{r}
+# Clean ID column and drop unimportant columns
+df_treatment_clean <- df_treatment %>% 
+  mutate(MouseID = str_trim(Animal.ID)) %>% 
+  select(MouseID, 
+         Sex, 
+         CFA_MO = CFA.MO, 
+         Treatment, 
+         SacDate = Sac.Date)
+
+# Join with rest of data
+df_final <- df_combined %>% 
+  left_join(df_treatment_clean, 
+            by = join_by(MouseID),
+            unmatched = "error")
+
+# Sanity check
+# setdiff(df_combined$MouseID, df_treatment_clean$MouseID) 
+# df_final %>% filter(is.na(Treatment))
+df_final %>% 
+  count(Timepoint, CFA_MO)
+# df_final %>% 
+#   count(MouseID, name = "n_timepoints") %>%
+#   count(n_timepoints)
+
+# # Export as CSV
+# write_csv(df_final, "VF_all_time_points.csv")
+```
+
+## Visualize Data Shape
+```{r}
+# Determind if log transformation is needed to address non-normality
+
+# # Look for skew
+# df_final %>% 
+#   ggplot(aes(
+#     x = X50..Threshold
+#   )) +
+#   geom_histogram(bins = 20)
+# 
+# # Log transform
+# df_log <- df_final %>% 
+#   mutate(log_threshold = log(X50..Threshold))
+# sum(df_log$X50..Threshold <= 0, na.rm = TRUE)
+# 
+# # See if log transform is needed
+# m_raw <- lmer(X50..Threshold ~ CFA_MO * Timepoint + (1 | MouseID), data = df_final)
+# m_log <- lmer(log_threshold ~ CFA_MO * Timepoint + (1 | MouseID), data = df_log)
+# 
+# plot(m_raw)
+# plot(m_log)
+
+# The Q-Q plots show a roughly normal distribution of residuals
+# So we will not log transform
+
+```
+
+## Analyze Data
+```{r}
+## Final inspection
+# Check n = 40
+n_distinct(df_final$MouseID)
+# Check
+df_treatment %>% 
+  count(Treatment)
+# Inspect mice without TBG/VEH treatment
+df_final |>
+  filter(Treatment == "") |>
+  select(MouseID, CFA_MO, SacDate, Timepoint) |>
+  arrange(MouseID, Timepoint)
+
+# Remove mice without treatment
+df_model <- df_final |>
+  filter(Treatment != "") |>
+  mutate(
+    CFA_MO    = factor(CFA_MO,    levels = c("MO", "CFA")),
+    Treatment = factor(Treatment, levels = c("VEH", "TBG"))
+  )
+# Check n = 36 
+n_distinct(df_model$MouseID)
+# Check for 120 rows
+nrow(df_model)
+
+df_model |>
+  count(CFA_MO, Treatment, Timepoint) |>
+  pivot_wider(names_from = Timepoint, values_from = n)
+# Check for correct number of timepoints 
+df_model |> count(MouseID, name = "n_timepoints") |> count(n_timepoints)
+
+# Evaluate if CFA decreases mechanical threshold
+df_induction <- df_final |>
+  filter(Timepoint %in% c("Pre-BL", "Post-BL")) |>
+  droplevels() |>
+  mutate(CFA_MO = factor(CFA_MO, levels = c("MO", "CFA")))
+
+m_induct <- mixed(
+  X50..Threshold ~ CFA_MO * Timepoint + (1 | MouseID),
+  data = df_induction, method = "KR"
+)
+
+# Evaluate if tabernanthalog reverses this effect
+m_treat <- mixed(
+  X50..Threshold ~ CFA_MO * Treatment * Timepoint + (1 | MouseID),
+  data = df_model |> filter(Timepoint %in% c("Day 1", "Day 2")) |> droplevels(),
+  method = "KR"
+)
+
+# Carry post-BL as covariate
+post_bl <- df_model |>
+  filter(Timepoint == "Post-BL") |>
+  select(MouseID, post_bl_threshold = X50..Threshold)
+
+df_treat <- df_model |>
+  filter(Timepoint %in% c("Day 1", "Day 2")) |>
+  droplevels() |>
+  left_join(post_bl, by = join_by(MouseID))
+
+m_treat_adj <- mixed(
+  X50..Threshold ~ post_bl_threshold + CFA_MO * Treatment * Timepoint + (1 | MouseID),
+  data = df_treat, method = "KR"
+)
+
+```
+
+## Filter for Animals Sacked on Final Day
+```{r}
+df_complete <- df_model |>
+  mutate(n_timepoints = n(), .by = MouseID) |>
+  filter(n_timepoints == 4) |>
+  select(-n_timepoints) |>
+  rename(threshold = X50..Threshold) |>
+  mutate(MouseID = factor(MouseID))
+
+# Verify balance
+df_complete |>
+  count(CFA_MO, Treatment, Timepoint) |>
+  pivot_wider(names_from = Timepoint, values_from = n)
+
+# Cross-check: these should all share one sac date
+df_complete |>
+  distinct(MouseID, SacDate) |>
+  count(SacDate)
+
+df_summary <- df_complete |>
+  summarise(
+    mean_threshold = mean(threshold),
+    se_threshold   = sd(threshold) / sqrt(n()),
+    .by = c(CFA_MO, Treatment, Timepoint)
+  )
+
+# # Export as CSV
+# write_csv(df_complete, "VF_complete.csv")
+```
+
+## Analyze Data
+```{r}
+aov_result <- aov_ez(
+  id      = "MouseID",
+  dv      = "threshold",
+  data    = df_complete,
+  between = c("CFA_MO", "Treatment"),
+  within  = "Timepoint"
+)
+
+aov_result
+summary(aov_result)  
+```
+
+## Follow-Up Contrasts
+```{r}
+# Simple effect: TBG vs VEH within each injury type, at each timepoint
+emmeans(aov_result, ~ Treatment | CFA_MO * Timepoint) |>
+  contrast("pairwise")
+
+# Interaction contrast: does the drug effect differ between CFA and MO?
+emmeans(aov_result, ~ Treatment * CFA_MO | Timepoint) |>
+  contrast(interaction = "pairwise")
+
+# Induction: consecutive timepoint changes within each injury type
+emmeans(aov_result, ~ Timepoint | CFA_MO) |>
+  contrast("consec")
+```
+
