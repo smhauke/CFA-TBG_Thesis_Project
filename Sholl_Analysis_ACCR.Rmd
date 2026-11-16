@@ -1,0 +1,391 @@
+---
+title: "Sholl_Analysis_ACCR"
+author: "Shelby Hauke"
+date: "2026-07-21"
+output: pdf_document
+---
+
+```{r}
+library(tidyverse)
+library(tinytex)
+```
+
+## Import Datasets
+```{r}
+setwd("C:/Users/shelb/OneDrive/Documents/UAB/Heinsbroek Lab Stuff/Microglia Project/Data Analysis/ACCR")
+df_ACCR <- read.csv("ACCR_full_20260720.csv")
+df_treatment <- read.csv("20250828 Treatment Groups.csv")
+
+# str(df_ACCR)
+# summary(df_ACCR)
+# unique(df_ACCR$Radius_um)
+
+# Define radius_grid
+radius_grid <- seq(5, 125, by = 5)
+
+# Add composite keys
+df_ACCR <- df_ACCR %>%
+  mutate(
+    slice_uid = str_c(Animal_ID, Slice_ID, sep = "_"),
+    cell_uid  = str_c(Animal_ID, Slice_ID, Cell_ID, sep = "_")
+  )
+
+# Fill in remaining rows with 0 intersections
+df_ACCR <- df_ACCR %>%
+  complete(
+    nesting(Animal_ID, slice_uid, cell_uid),
+    Radius_um = radius_grid,
+    fill = list(Intersections = 0)
+  )
+
+# Verification
+stopifnot(
+  all(count(df_ACCR, cell_uid)$n == length(radius_grid)),
+  !any(is.na(df_ACCR$Intersections))
+)
+
+# Variables: Radius_um, Cell_ID, Intersections, Animal_ID, Slice_ID
+```
+
+## Merge Treatment With Data
+```{r}
+df_treatment_clean <- df_treatment %>% 
+  mutate(
+    Animal_ID = str_trim(Animal.ID),
+    CFA_MO    = str_trim(CFA.MO),
+    Treatment = str_trim(Treatment),
+    Sex       = str_trim(Sex)
+    ) %>% 
+  select(Animal_ID, 
+         Sex, 
+         CFA_MO = CFA.MO, 
+         Treatment, 
+         SacDate = Sac.Date)
+
+# Join with rest of data
+df_final <- df_ACCR %>% 
+  left_join(df_treatment_clean, 
+            by = join_by(Animal_ID))
+
+# Catch animals that don't match
+df_final %>% 
+  filter(is.na(Treatment) | is.na(CFA_MO)) %>%
+  distinct(Animal_ID)
+
+# Check A
+allowed_treatment <- c("VEH", "TBG", NA)
+
+# bad_labels <- setdiff(unique(df_final$Treatment), allowed_treatment)
+# if (length(bad_labels) > 0) {
+#   stop("Unexpected Treatment values: ",
+#        paste(sprintf("[%s]", bad_labels), collapse = ", "))
+# }
+
+# Check B
+treatment_status <- df_final |>
+  summarise(
+    n_rows           = n(),
+    n_missing        = sum(is.na(Treatment)),
+    n_labels         = n_distinct(Treatment, na.rm = TRUE),
+    adjuvant_missing = any(is.na(CFA_MO)),
+    .by = Animal_ID
+  ) |>
+  mutate(
+    status = case_when(
+      adjuvant_missing    ~ "ERROR: not in treatment sheet",
+      n_labels > 1        ~ "ERROR: conflicting labels",
+      n_missing == n_rows ~ "OK: no drug arm",
+      n_missing > 0       ~ "ERROR: partially missing",
+      TRUE                ~ "OK: labelled"
+    )
+  )
+
+treatment_status |> count(status)
+
+problems <- treatment_status |> filter(str_starts(status, "ERROR"))
+if (nrow(problems) > 0) {
+  print(as.data.frame(problems))
+  stop(nrow(problems), " animal(s) have inconsistent treatment labels.")
+}
+
+# Sanity check
+# df_final %>% 
+#   count(SacDate, CFA_MO)
+df_treatment_clean %>% count(CFA_MO, Treatment)
+```
+
+## Implement Exclusion Criteria
+```{r}
+
+```
+
+## Inspect Data
+```{r}
+# Check if all cells have same number of radii
+df_final %>% 
+  summarise(n_radii = n(), .by = cell_uid) %>% 
+  count(n_radii)
+
+```
+
+## Set Factor Levels
+```{r}
+# Set factor levels
+df_final <- df_final %>% 
+  mutate(
+    CFA_MO = factor(CFA_MO, levels = 
+                      c("MO", "CFA")),
+    Treatment = factor(Treatment, levels = 
+                         c("VEH", "TBG"))
+  )
+
+# Check (if expecting no NA)
+# stopifnot(!any(is.na(df_final$Treatment)))
+```
+
+## Subset to Day 2 Animals
+```{r}
+# Check the exact date string before hardcoding it
+df_final |> count(SacDate)
+
+df_day2 <- df_final |>
+  filter(SacDate == "9/6/2025", !is.na(Treatment))
+
+stopifnot(nrow(df_day2) > 0)
+
+# Confirm what survived
+df_day2 |>
+  summarise(
+    n_animals = n_distinct(Animal_ID),
+    n_slices  = n_distinct(slice_uid),
+    n_cells   = n_distinct(cell_uid),
+    .by = c(CFA_MO, Treatment)
+  )
+```
+
+## Filter Out Radii With Few Intersections
+```{r}
+# Determine what percentage of our treatment groups have >0 intersections at each radii
+window_check <- df_day2 |>
+  summarise(
+    pct_nonzero = 100 * mean(Intersections > 0),
+    mean_int    = mean(Intersections),
+    .by = c(CFA_MO, Radius_um)
+  )
+
+# Filter for radii where at least 2% of animals
+suggested_window <- window_check |>
+  filter(pct_nonzero >= 2) |>
+  summarise(max_r = max(Radius_um), .by = CFA_MO) |>
+  pull(max_r) |>
+  max()
+ 
+suggested_window
+ 
+analysis_window <- suggested_window   # override manually if you prefer
+ 
+df_model <- df_day2 |> filter(Radius_um <= analysis_window)
+```
+
+## Aggregate Data Level by Level
+```{r}
+# Dataframe variable inventory:
+# Radius_um, Cell_ID, Intersections, Animal_ID, Slice_ID
+# Sex, CFA_MO, Treatment, SacDate
+
+## Cells -> Slice
+slice_profile <- df_model %>% 
+  summarise(
+    slice_mean = mean(Intersections),
+    .by = c(CFA_MO, Treatment, Animal_ID, slice_uid, Radius_um)
+  )
+
+## Slice -> Animal
+animal_profile <- slice_profile %>% 
+  summarise(
+    mean_int = mean(slice_mean),
+    .by = c(CFA_MO, Treatment, Animal_ID, Radius_um)
+  )
+
+## Animal -> Group
+group_profile <- animal_profile %>% 
+  summarise(
+    grp_mean = mean(mean_int),
+    grp_sem = sd(mean_int) / sqrt(n()),
+    n_animals = n(),
+    .by = c(CFA_MO, Treatment, Radius_um)
+  ) %>% 
+  mutate(
+    group = str_c(CFA_MO, Treatment, sep = " + ") %>%
+      fct_relevel("MO + VEH", "MO + TBG", "CFA + VEH", "CFA + TBG")
+  )
+
+group_profile %>%  
+  distinct(CFA_MO, Treatment, n_animals)
+
+```
+
+## Initial Data Visualization
+```{r}
+
+```
+
+
+## Figure 1: Sholl Profile Plot
+```{r}
+# Color scheme 
+# Note: contrasts with poster colors + colorblind-friendly
+grp_cols <- c(
+  "MO + VEH"  = "grey40",
+  "MO + TBG"  = "#D55E00",
+  "CFA + VEH" = "grey40",
+  "CFA + TBG" = "#D55E00"
+)
+
+grp_lines <- c(
+  "MO + VEH"  = "dashed",
+  "MO + TBG"  = "dashed",
+  "CFA + VEH" = "solid",
+  "CFA + TBG" = "solid"
+)
+
+# a graph, f i n a l l y !
+
+# Skeleton
+fig1 <- group_profile %>% 
+  ggplot(aes(
+    x = Radius_um, 
+    y = grp_mean,
+    color = group,
+    fill = group,
+    linetype = group
+  ))
+
+# Treatment Bands + Lines
+fig1 <- fig1 +
+  geom_ribbon(aes(
+    ymin = grp_mean - grp_sem, 
+    ymax = grp_mean + grp_sem),
+    alpha = 0.15,
+    color = NA
+  ) +
+  geom_line(
+    linewidth = 0.8
+    ) 
+
+# Scales and Labels
+fig1 <- fig1 +
+  scale_color_manual(
+    values = grp_cols
+    ) +
+  scale_fill_manual(
+    values = grp_cols
+    ) +
+  scale_linetype_manual(
+    values = grp_lines 
+    ) +
+  labs(
+    x = "Distance from Soma (um)",
+    y = "Sholl Intersections",
+    color = NULL, fill = NULL, linetype = NULL
+  ) +
+  theme_classic() +
+  theme(
+    legend.position = c(0.98, 0.98),
+    legend.justification = c(1, 1),
+    legend.background = element_blank(),
+    legend.key.width = unit(1.4, "cm")
+  )
+
+# Display Figure
+fig1
+
+# Save Plot
+ggsave("Sholl_Profile_Plot_ACCL.png", fig1, width = 5, height = 4, dpi = 300)
+
+```
+
+## Figure 2: AUC
+```{r}
+# Definition of AUC: "Trapezoidal integration of the animal-mean Sholl profile from 5 to 95 µm"
+
+# Helper function
+auc_trap <- function(x, y) {
+  ord <- order(x)
+  x <- x[ord]; y <- y[ord]
+  sum(diff(x) * (head(y, -1) + tail(y, -1)) / 2)
+}
+# Test: triangle with base of 2 and height of 1 (should return 1)
+# auc_trap(c(0, 1, 2), c(0, 1, 0)) 
+stopifnot(all.equal(auc_trap(c(0, 1, 2), c(0, 1, 0)), 1))
+
+auc_animal <- animal_profile %>% 
+  summarise(
+    auc = auc_trap(Radius_um, mean_int),
+    .by = c(CFA_MO, Treatment, Animal_ID)
+  ) %>% 
+  mutate(
+    group = str_c(CFA_MO, Treatment, sep = " + ") %>% 
+      fct_relevel("MO + VEH", "MO + TBG", "CFA + VEH", "CFA + TBG")
+  )
+
+stopifnot(nrow(auc_animal) == 16)
+
+trt_cols <- c(VEH = "grey40", TBG = "#D55E00")
+
+# Skeleton
+fig2 <- auc_animal %>% 
+  ggplot(aes(
+    x = group,
+    y = auc,
+    color = Treatment
+  )) 
+
+# Summary Layers
+fig2 <- fig2 +
+  stat_summary(
+    fun.data = mean_se, 
+    geom = "errorbar", 
+    width = 0.2
+    ) +
+  stat_summary(
+    fun = mean, 
+    geom = "crossbar", 
+    width = 0.4, 
+    linewidth = 0.3)
+
+# Animal Points
+fig2 <- fig2 +
+  geom_point(
+    position = position_jitter(width = 0.15, height = 0, seed = 42),
+    size = 2,
+    alpha = 0.8
+  ) 
+
+# Scales and Labels
+fig2 <- fig2 +
+  scale_color_manual(values = trt_cols) +
+  expand_limits(y = 0) +
+  labs(
+    x = NULL,
+    y = "AUC",
+    color = "Treatment"
+  ) +
+  theme_classic() +
+  guides(color = "none")
+
+# Display Figure
+fig2
+
+# Save Plot
+# ggsave("AUC_Plot_ACCR.png", fig2, width = 5, height = 4, dpi = 300)
+
+# Double-check
+# auc_animal |>
+#   summarise(
+#     mean_auc = mean(auc),
+#     sem_auc = sd(auc) / sqrt(n()),
+#     n = n(),
+#     .by = group
+#   )
+```
