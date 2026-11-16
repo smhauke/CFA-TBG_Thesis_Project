@@ -1,0 +1,286 @@
+---
+title: "ACCL_PNN-PV_Spots_Analysis"
+author: "Shelby Hauke"
+date: "2026-10-28"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Setup
+```{r libraries}
+library(dplyr) # data wrangling (using filter(), mutate(), and summarise())
+library(stringr) # for cleaning and building text (using str_trim() and str_c())
+library(purrr) # map() the same model over several outcomes (using map(), list_rbind(), and set_names())
+library(ggplot2) # for generating figures
+library(patchwork) # for putting several ggplots side by side
+library(emmeans) # for model-estimated means, planned contrasts, and effect sizes
+library(here) # for creating file paths that work from the project folder
+
+here::i_am("ACCL_PNN-PV_Spots_Analysis.Rmd")
+```
+## Read in Treatment Key
+```{r}
+treatment <- read.csv(here("20250828 Treatment Groups.csv")) |>
+  transmute(
+    animal_id = str_trim(Animal.ID),
+    Sex = str_trim(Sex),
+    CFA_MO = str_trim(CFA.MO),
+    Treatment = coalesce(na_if(str_trim(Treatment), ""), "none"),
+    Day = case_when(Sac.Date == "9/4/2025" ~ "Day 0",
+                    Sac.Date == "9/5/2025" ~ "Day 1",
+                    Sac.Date == "9/6/2025" ~ "Day 2"),
+    zero_h = Day == "Day 0" & Treatment != "none",
+    group = if_else(Treatment == "none", CFA_MO, str_c(CFA_MO, "+", Treatment))
+  )
+treatment |> count(Day, CFA_MO, Treatment, zero_h)
+```
+
+## Import Data
+```{r}
+read_spots <- function(folder, prefix) {
+  c("Day 0" = "2025-09-04", "Day 1" = "2025-09-05", "Day 2" = "2025-09-06") |>
+    map(\(date) read.csv(here("Spots", folder, str_c(prefix, "_ACCL_long_", date, ".csv")))) |>
+    list_rbind(names_to = "Day")
+}
+
+pv    <- read_spots("pv_reshaped", "PV") |>
+  select(animal_id, slice_id = slice_uid, n_pv = n_spots)
+pnn   <- read_spots("pnn_reshaped", "PNN") |>
+  select(animal_id, slice_id = slice_uid, n_pnn = n_spots, pnn_intensity = mean_intensity)
+coloc <- read_spots("coloc_reshaped", "PNN-PV-Coloc") |>
+  select(animal_id, slice_id = slice_uid, n_coloc = n_spots)
+
+
+slices <- pv |>
+  left_join(pnn, by = join_by(animal_id, slice_id), relationship = "one-to-one") |>
+  left_join(coloc, by = join_by(animal_id, slice_id), relationship = "one-to-one") |>
+  left_join(treatment, by = join_by(animal_id),
+            relationship = "many-to-one")
+
+stopifnot(
+  !anyNA(slices$n_pv),
+  !anyNA(slices$n_coloc),
+  all(slices$n_coloc <= slices$n_pv)   # coloc cells are a subset of PV+ cells
+)
+```
+
+## Set Factors
+```{r}
+tp_levels <- c("Pre-BL", "Post-BL", "Day 1", "Day 2")
+
+slices <- slices |>
+  mutate(
+    CFA_MO = factor(CFA_MO, levels = c("MO", "CFA")),
+    Sex = factor(Sex, levels = c("F", "M")),
+    Day = factor(Day, levels = c("Day 0", "Day 1", "Day 2"))
+  )
+```
+
+## Average by Animal
+```{r}
+mouse <- slices |>
+  summarise(
+    pnn_density = mean(n_pnn),            # PNNs per image
+    pnn_intensity = mean(pnn_intensity),  # mean WFA intensity
+    pv_density = mean(n_pv),              # PV+ cells per image
+    n_pv = sum(n_pv),
+    n_coloc = sum(n_coloc),
+    n_slices = n(),
+    .by = c(animal_id, Sex, CFA_MO, Treatment, group, Day, zero_h)
+  ) |>
+  mutate(coverage = n_coloc / n_pv)   # share of PV+ cells that have a PNN
+```
+
+
+## Model A: Effect of CFA
+```{r}
+model_a_data <- mouse |> filter(Treatment %in% c("none", "VEH"), !zero_h)
+
+count(model_a_data, Day, CFA_MO)
+
+fit_model_a <- function(outcome, data = model_a_data) {
+  lm(reformulate(c("CFA_MO * Day", "Sex"), response = outcome), data = data)
+}
+
+report_model_a <- function(model) {
+  list(
+    joint_tests = joint_tests(model),
+    cfa_vs_mo = emmeans(model, ~ CFA_MO) |>
+      pairs(reverse = TRUE) |>
+      summary(infer = TRUE),
+    cfa_vs_mo_by_day = emmeans(model, ~ CFA_MO | Day) |>
+      pairs(reverse = TRUE) |>
+      summary(infer = TRUE),
+    effect_size = eff_size(
+      emmeans(model, ~ CFA_MO),
+      sigma = sigma(model), edf = df.residual(model), method = "revpairwise"
+    )
+  )
+}
+
+histology_outcomes <- c("pnn_density", "pv_density")
+
+models_a <- histology_outcomes |>
+  set_names() |>
+  map(fit_model_a)
+
+map(models_a, report_model_a)
+```
+
+## Model B
+```{r}
+model_b_data <- mouse |>
+  filter(Day != "Day 0") |>
+  mutate(Day = droplevels(Day),
+         Treatment = factor(Treatment, levels = c("VEH", "TBG")))
+
+count(model_b_data, Day, CFA_MO, Treatment)
+
+report_model_b <- function(model) {
+  list(
+    joint_tests = joint_tests(model),
+    tbg_vs_veh = emmeans(model, ~ Treatment | CFA_MO) |>
+      pairs(reverse = TRUE) |>
+      summary(infer = TRUE),
+    tbg_effect_cfa_vs_mo = emmeans(model, ~ Treatment * CFA_MO) |>
+      contrast(interaction = c("revpairwise", "revpairwise")) |>
+      summary(infer = TRUE),
+    tbg_effect_day2_vs_day1 = emmeans(model, ~ Treatment * Day | CFA_MO) |>
+      contrast(interaction = c("revpairwise", "revpairwise")) |>
+      summary(infer = TRUE)
+  )
+}
+
+models_b <- histology_outcomes |>
+  set_names() |>
+  map(fit_model_b)
+
+map(models_b, report_model_b)
+
+```
+
+
+```{r}
+fit_model_b <- function(outcome, data = model_b_data) {
+  lm(reformulate(c("CFA_MO * Treatment * Day", "Sex"), response = outcome), data = data)
+}
+
+tbg_in_cfa <- function(model) {
+  pairs(emmeans(model, ~ Treatment | CFA_MO), reverse = TRUE) |>
+    summary(infer = TRUE) |>
+    as_tibble() |>
+    filter(CFA_MO == "CFA") |>
+    select(estimate, lower.CL, upper.CL, p.value)
+}
+
+model_b_results <- c("pnn_density", "pnn_intensity", "pv_density") |>
+  set_names() |>
+  map(fit_model_b) |>
+  map(tbg_in_cfa) |>
+  list_rbind(names_to = "outcome")
+model_b_results
+```
+
+```{r}
+model_b_results |>
+  filter(outcome %in% c("pnn_density", "pnn_intensity")) |>
+  mutate(p_holm = p.adjust(p.value, method = "holm"))
+```
+
+## Histology Figure Helpers
+```{r}
+group_colors <- c("MO+VEH" = "#969696", "MO+TBG" = "#252525",
+                  "CFA+VEH" = "#FDB863", "CFA+TBG" = "#E66101")
+pain_colors <- c(MO = "#969696", CFA = "#FDB863")  # "no TBG" mice use the VEH colors
+theme_set(theme_classic(base_size = 12))
+
+# Turn any emmeans summary into estimate / lower / upper columns
+tidy_emm <- function(emm, ...) {
+  lookup <- c(emmean = "estimate", response = "estimate", prob = "estimate",
+              lower.CL = "lower", upper.CL = "upper",
+              asymp.LCL = "lower", asymp.UCL = "upper")
+  summary(emm, ...) |>
+    as_tibble() |>
+    rename_with(\(x) unname(lookup[x]), .cols = any_of(names(lookup)))
+}
+
+point_shapes <- c("F" = 16, "M" = 17, "F, 0 h" = 1, "M, 0 h" = 2)
+day_levels <- c("Day 0", "Day 1", "Day 2")
+
+# x position: the day, shifted so the groups sit side by side
+x_pos <- function(day, group, width = 0.7) {
+  k <- nlevels(group)
+  match(as.character(day), day_levels) + (as.integer(group) - (k + 1) / 2) * width / k
+}
+
+plot_histology <- function(outcome, y_label, emm_a, emm_b, data = mouse) {
+  # Model A: mice never given TBG, colored by pain group
+  a_mice <- data |>
+    filter(Treatment %in% c("none", "VEH"), !zero_h) |>
+    mutate(x = x_pos(Day, CFA_MO) - 0.05)
+  emm_a <- emm_a |> mutate(x = x_pos(Day, CFA_MO) + 0.05)
+
+  # Model B: Day 1-2 mice, plus the 0-h mice as open symbols at Day 0
+  b_mice <- data |>
+    filter(Day != "Day 0" | zero_h) |>
+    mutate(group = factor(group, levels = names(group_colors)),
+           point = if_else(zero_h, str_c(Sex, ", 0 h"), as.character(Sex)),
+           x = x_pos(Day, group) - 0.04)
+  emm_b <- emm_b |>
+    mutate(group = factor(str_c(CFA_MO, "+", Treatment), levels = names(group_colors)),
+           x = x_pos(Day, group) + 0.04)
+
+  # One y-range for both panels
+  y_range <- range(data[[outcome]], emm_a$lower, emm_a$upper, emm_b$lower, emm_b$upper,
+                   na.rm = TRUE)
+
+  draw <- function(mice, emm, color_var, shape_var) {
+    ggplot(mice, aes(x, .data[[outcome]], color = .data[[color_var]])) +
+      geom_point(aes(shape = .data[[shape_var]]), size = 2, alpha = 0.8,
+                 position = position_jitter(width = 0.015, height = 0, seed = 1)) +
+      geom_errorbar(data = emm, aes(y = estimate, ymin = lower, ymax = upper),
+                    width = 0.05, linewidth = 0.7) +
+      geom_errorbar(data = emm, aes(y = estimate, ymin = estimate, ymax = estimate),
+                    width = 0.12, linewidth = 1.4) +
+      scale_x_continuous(breaks = 1:3, labels = day_levels, limits = c(0.5, 3.5)) +
+      scale_shape_manual(values = point_shapes, limits = names(point_shapes), name = NULL) +
+      coord_cartesian(ylim = y_range)
+  }
+
+  panel_a <- draw(a_mice, emm_a, "CFA_MO", "Sex") +
+    scale_color_manual(values = pain_colors, name = NULL) +
+    labs(title = "Model A: CFA vs MO", x = NULL, y = y_label)
+  panel_b <- draw(b_mice, emm_b, "group", "point") +
+    scale_color_manual(values = group_colors, name = NULL) +
+    labs(title = "Model B: TBG vs VEH", x = NULL, y = NULL)
+
+  panel_a + panel_b +
+    plot_layout(widths = c(1, 1.5), guides = "collect") &
+    theme(legend.position = "right")
+}
+```
+
+## Plot Histology Data
+```{r pnn-figure}
+plot_histology(
+  "pnn_density", "PNNs per image",
+  emm_a = tidy_emm(emmeans(models_a$pnn_density, ~ CFA_MO | Day)),
+  emm_b = tidy_emm(emmeans(models_b$pnn_density, ~ Treatment | CFA_MO * Day))
+)
+```
+
+## Plot PV Density Data
+```{r}
+plot_histology(
+  "pv_density", "PV+ cells per image",
+  emm_a = tidy_emm(emmeans(models_a$pv_density, ~ CFA_MO | Day)),
+  emm_b = tidy_emm(emmeans(models_b$pv_density, ~ Treatment | CFA_MO * Day))
+)
+```
+
+
+
+
