@@ -307,7 +307,6 @@ ggsave("Sholl_Profile_Plot_ACCL.png", fig1, width = 5, height = 4, dpi = 300)
 
 ## Figure 2: AUC
 ```{r}
-# Definition of AUC: "Trapezoidal integration of the animal-mean Sholl profile from 5 to 95 µm"
 
 # Helper function
 auc_trap <- function(x, y) {
