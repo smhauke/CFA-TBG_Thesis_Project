@@ -307,11 +307,6 @@ ggsave("Sholl_Profile_Plot_ACCL.png", fig1, width = 5, height = 4, dpi = 300)
 
 ## Figure 2: AUC
 ```{r}
-# Now these calculations go over my head a bit, so I let Claude write most of this. I will include direct quotes explaining  each step since I cannot explain them in my own words. 
-
-# "AUC per animal is the trapezoidal integral of intersections over radius. Since your radii are evenly spaced at 5 µm and complete for every cell, you can use the trapezoid rule directly."
-
-# Methods section definition of AUC: "Trapezoidal integration of the animal-mean Sholl profile from 5 to 95 µm"
 
 # Helper function
 auc_trap <- function(x, y) {
